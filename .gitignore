@@ -21,5 +21,6 @@ env/
 .DS_Store
 Thumbs.db
 
-# Local demo output
-aed_demo.png
+# Local demo output (root-level scratch only; keep docs/aed_demo.png tracked)
+/aed_demo.png
+examples/aed_demo.png
