@@ -1,0 +1,10 @@
+# Core algorithm + local demo
+numpy>=1.21
+matplotlib>=3.5
+
+# AWS clients / Lambda (only needed for the Kinesis clients and cloud deployment)
+boto3>=1.26
+botocore>=1.29
+
+# Tests (mock DynamoDB)
+moto>=4.0

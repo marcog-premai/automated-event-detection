@@ -1,0 +1,332 @@
+#
+# Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License").
+# You may not use this file except in compliance with the License.
+# A copy of the License is located at
+# 
+# http://aws.amazon.com/apache2.0
+# 
+# or in the "license" file accompanying this file. This file is distributed
+# on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+# express or implied. See the License for the specific language governing
+# permissions and limitations under the License.
+# 
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudFormation Template for Automated Event Detection'
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+    - Label:
+        default: Environment Information
+      Parameters:
+      - SNSTopicSubscription 
+      - SNSTopicName     
+      - EventsDDBName
+      - EventsDataStreamName
+      - ChangePointsDDBName
+      - BatchSize      
+    - Label:
+        default: AED Parameters
+      Parameters:
+      - AEDStartup
+      - AEDAlphaLevel
+      - AEDChangeDifferenceWindow
+      - AEDPracticalSignificanceThreshold
+Parameters:
+  EventsDDBName: 
+    Description: "DynamoDB table name for storing events"
+    Type: String
+    Default: aed_stream_data
+  ChangePointsDDBName: 
+    Description: "DynamoDB table name for change points detected"
+    Type: String
+    Default: aed_change_points
+  EventsDataStreamName: 
+    Description: "Kinesis stream name for events"
+    Type: String
+    Default: aed_events_data_stream
+  SNSTopicName: 
+    Description: "SNS topic for notifying of change points"
+    Type: String
+    Default: AedEventDetectionSNSTopic  
+  SNSTopicSubscription: 
+    Description: "Email for notifications (must confirm subscription)"
+    Type: String
+    Default: test@test.com 
+  AEDStartup: 
+    Description: "AED Startup: The number of samples to include in the AED initialization stage"
+    Type: String
+    Default: 5
+  AEDAlphaLevel: 
+    Description: "AED Startup: the smallest change to identify "
+    Type: String
+    Default: 0.01
+  AEDChangeDifferenceWindow:
+    Description: "AED Startup: number of points around the change to ignore "
+    Type: String
+    Default:  5
+  AEDPracticalSignificanceThreshold:     
+    Description: "AED Startup: Changes smaller than this are not designated as change points "
+    Type: String
+    Default: 0
+  BatchSize:     
+    Description: "Number of data points after which change point assessment should be made"
+    Type: Number
+    Default: 10
+Mappings:
+  RegionMap:
+    "us-east-1":
+      "SciPy1x": "arn:aws:lambda:us-east-1:668099181075:layer:AWSLambda-Python36-SciPy1x:37"
+    "us-west-2":
+      "SciPy1x": "arn:aws:lambda:us-west-2:420165488524:layer:AWSLambda-Python36-SciPy1x:35"
+    "eu-west-1":
+      "SciPy1x": "arn:aws:lambda:eu-west-1:399891621064:layer:AWSLambda-Python36-SciPy1x:37"
+Resources:
+  ChangePointNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties: 
+      DisplayName: !Ref SNSTopicName
+      TopicName: !Ref SNSTopicName
+  MySubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Endpoint: !Ref SNSTopicSubscription
+      Protocol: email
+      TopicArn: !Ref ChangePointNotificationTopic
+  EventsDataStream:
+    Type: AWS::Kinesis::Stream
+    DeletionPolicy: Delete
+    Properties:
+      Name: !Ref EventsDataStreamName
+      RetentionPeriodHours: 24
+      ShardCount: 1
+  DataStreamTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    Properties:
+      TableName: !Ref EventsDDBName
+      AttributeDefinitions:
+      - AttributeName: date
+        AttributeType: S
+      - AttributeName: timestamp
+        AttributeType: S
+      KeySchema:
+      - AttributeName: date
+        KeyType: HASH
+      - AttributeName: timestamp
+        KeyType: RANGE
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 20
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+  ChangePointsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    Properties:
+      TableName: !Ref ChangePointsDDBName
+      AttributeDefinitions:
+      - AttributeName: date
+        AttributeType: S
+      - AttributeName: timestamp
+        AttributeType: S
+      KeySchema:
+      - AttributeName: date
+        KeyType: HASH
+      - AttributeName: timestamp
+        KeyType: RANGE
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+  EventRecorderLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code: 
+        S3Bucket: aws-bigdata-blog
+        S3Key: artifacts/automated_event_detection/event_detection.zip
+      Handler: events_recorder.lambda_handler
+      Runtime: python3.7
+      Role:
+        Fn::GetAtt:
+        - EventRecorderLambdaRole
+        - Arn
+      Environment:
+        Variables:
+          AED_EVENTS_TABLE: !Ref EventsDDBName
+  EventRecorderLambdaMapping:
+    DependsOn: 
+        - EventRecorderLambda
+        - EventsDataStream
+    Type: AWS::Lambda::EventSourceMapping
+    Properties: 
+      BatchSize: !Ref BatchSize
+      Enabled: True
+      EventSourceArn: !GetAtt EventsDataStream.Arn
+      FunctionName: 
+            Fn::GetAtt:
+            - EventRecorderLambda
+            - Arn
+      StartingPosition: TRIM_HORIZON         
+  EventRecorderLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service:
+            - lambda.amazonaws.com
+          Action:
+          - sts:AssumeRole
+      Path: /
+      #RoleName: event_recorder
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+      - PolicyName: event_recorder_policy
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action:
+            - kinesis:DescribeStream
+            - kinesis:GetRecords
+            - kinesis:GetShardIterator
+            - kinesis:ListStreams
+            Resource:
+              Fn::GetAtt:
+              - EventsDataStream
+              - Arn
+          - Effect: Allow
+            Action:
+            - dynamodb:PutItem
+            Resource:
+              Fn::GetAtt:
+              - DataStreamTable
+              - Arn
+  EventDetectionLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code: 
+        S3Bucket: aws-bigdata-blog
+        S3Key: artifacts/automated_event_detection/event_detection.zip
+      Handler: event_detection.lambda_handler
+      # NOTE that the Python runtime version must match the version of the SciPy later ... 
+      # or you spend MANY hours debugging! 
+      Runtime: python3.6
+      Layers:
+      #- Fn::Sub: arn:aws:lambda:us-west-2:420165488524:layer:AWSLambda-Python36-SciPy1x:2
+      - !FindInMap [RegionMap, !Ref "AWS::Region", "SciPy1x"]
+      Role:
+        Fn::GetAtt:
+        - EventDetectionLambdaRole
+        - Arn
+      Timeout: 600
+      MemorySize: 512
+      Environment:
+        Variables:
+          AED_STARTUP: !Ref AEDStartup
+          AED_ALPHA_LEVEL: !Ref AEDAlphaLevel
+          AED_CHANGE_DIFFERENCE_WINDOW: !Ref AEDChangeDifferenceWindow
+          AED_PRACTICAL_SIGNIFICANCE_THRESHOLD: !Ref AEDPracticalSignificanceThreshold
+          AED_NOTIFICATION: !Ref ChangePointNotificationTopic  
+          AED_CHANGE_POINTS_TABLE: !Ref ChangePointsDDBName
+          AED_EVENTS_TABLE: !Ref EventsDDBName
+          AED_LAST_CHANGE_POINT: 'aed_last_change_point'          
+  EventDetectionLambdaMapping:
+    DependsOn: 
+    - EventDetectionLambda
+    - DataStreamTable
+    Type: AWS::Lambda::EventSourceMapping
+    Properties: 
+      BatchSize: 1
+      # TODO Add this/SNS for rejected records
+      #DestinationConfig: 
+      #  DestinationConfig
+      Enabled: True
+      EventSourceArn: 
+            Fn::GetAtt:
+            - DataStreamTable
+            - StreamArn
+      FunctionName: 
+            Fn::GetAtt:
+            - EventDetectionLambda
+            - Arn
+      StartingPosition: TRIM_HORIZON            
+
+  EventDetectionLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service:
+            - lambda.amazonaws.com
+          Action:
+          - sts:AssumeRole
+      Path: /
+      #RoleName: event_detection
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+      - PolicyName: event_detection_policy
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action:
+            - dynamodb:GetItem
+            - dynamodb:Query
+            Resource:
+              Fn::GetAtt:
+              - DataStreamTable
+              - Arn
+          - Effect: Allow
+            Action:
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:Query
+            Resource:
+              Fn::GetAtt:
+              - ChangePointsTable
+              - Arn
+          - Effect: Allow
+            Action:
+            - sns:Publish
+            Resource: !Join
+            - ":"
+            - - "arn:aws:sns"
+              - !Ref "AWS::Region"
+              - !Ref "AWS::AccountId"
+              - Fn::GetAtt:
+                - ChangePointNotificationTopic
+                - TopicName
+          - Effect: Allow
+            Action:
+            - dynamodb:GetRecords
+            - dynamodb:GetShardIterator
+            - dynamodb:DescribeStream
+            - dynamodb:ListStreams
+            Resource:
+              Fn::GetAtt:
+              - DataStreamTable
+              - StreamArn
+          - Effect: Allow
+            Action:
+            - ssm:DescribeParameter*
+            - ssm:GetParameter*
+            - ssm:PutParameter
+            Resource: !Join
+            - ":"
+            - - "arn:aws:ssm"
+              - !Ref "AWS::Region"
+              - !Ref "AWS::AccountId"
+              - "parameter/aed*"
